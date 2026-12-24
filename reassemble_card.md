@@ -25,7 +25,7 @@ A LeRobot Dataset v3 port of **REASSEMBLE** — a multimodal dataset for **conta
 
 ## What this is
 
-The original REASSEMBLE ships one HDF5 per recording session (encoded video blobs, raw PCM audio, a sparse event stream, multi-rate proprioception + force/torque, and hierarchical action-segment annotations). This port converts those **149 recordings into 149 LeRobot episodes** (one recording = one long-horizon episode), with all sensors resampled onto a uniform **30 fps** grid whose master clock is the hand-camera timestamps.
+The original REASSEMBLE ships one HDF5 per recording session (encoded video blobs, MP3 bytes stored as integers, a sparse event stream, multi-rate proprioception + force/torque, and hierarchical action-segment annotations). This port converts those **149 recordings into 149 LeRobot episodes** (one recording = one long-horizon episode), with all sensors resampled onto a uniform **30 fps** grid whose master clock is the hand-camera timestamps.
 
 - **Episodes:** 149
 - **Frames:** 1,433,406 @ 30 fps
@@ -54,7 +54,7 @@ The original REASSEMBLE ships one HDF5 per recording session (encoded video blob
 LeRobot is fixed-fps and frame-aligned, so this port makes deliberate tradeoffs:
 
 - **Resampling:** every sensor is nearest-neighbour sampled to 30 fps. High-rate force/torque (~1.7 kHz measured, ~0.5 kHz base) is therefore **downsampled** in the frame stream.
-- **Audio is not a frame feature.** It's preserved as a per-episode sidecar `audio/episode_XXXXXX/{hand,hama1,hama2}.wav` (16 kHz PCM). The LeRobot dataloader does **not** return audio tensors.
+- **Audio is not a frame feature.** It's preserved as a per-episode sidecar `audio/episode_XXXXXX/{hand,hama1,hama2}.wav`. The target format is 16 kHz PCM_32 WAV with source channels preserved. Earlier conversions, including revision `37d242d`, stored encoded MP3 byte values as samples. Regenerate those files from the original HDF5 with the updated converter before using them. The dataloader does not return audio tensors. Audio-to-video alignment is unverified.
 - **Raw events are not a frame feature.** The full sparse event stream is preserved losslessly as a per-episode sidecar `events/episode_XXXXXX.npz` (`events`: N×3 int64 `x,y,polarity`; `timestamps`: N float64). The event-camera *render* is available as the `event_cam` video.
 - **Missing cameras:** a few recordings are missing a camera (e.g. `2025-01-10-16-17-40` has no hand cam — a known issue from the source README). Those frames are **black-filled** for the missing stream to keep the schema consistent.
 

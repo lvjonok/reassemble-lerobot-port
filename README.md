@@ -23,7 +23,7 @@ If you just want to *use* the data, grab the HF dataset above — you don't need
 ## Prerequisites
 
 - A clone of [`huggingface/lerobot`](https://github.com/huggingface/lerobot) with the `dataset` extra installed (these scripts import `lerobot.datasets`). Drop `scripts/*.py` into `examples/port_datasets/` or run them against an installed `lerobot`.
-- `ffmpeg` on `PATH` (video decode/encode).
+- `ffmpeg` on `PATH` (video decode/encode and MP3 decoding with `--audio`).
 - Python deps beyond lerobot: `h5py`, `soundfile`. With `uv`: `uv run --with h5py --with soundfile python scripts/port_reassemble.py ...`
 - **Disk:** `data.zip` is ~59 GB; uncompressed total is ~264 GB. Do **not** bulk-unzip — the porter streams one h5 at a time from the zip.
 - **RAM:** a few GB peak (streaming). The binding constraint when parallelising is RAM, not CPU.
@@ -122,7 +122,11 @@ that grid forces real tradeoffs — read these before relying on the data:
   force/torque (~1.7 kHz measured, ~0.5 kHz base) is therefore **downsampled** in the frame stream.
 - **Audio is not a frame feature.** LeRobot has no standalone audio slot and v3 packs several
   episodes per mp4, so audio is written as per-episode sidecars
-  `audio/episode_XXXXXX/{hand,hama1,hama2}.wav` (16 kHz PCM). The dataloader does not return audio.
+  `audio/episode_XXXXXX/{hand,hama1,hama2}.wav`. With `--audio`, FFmpeg decodes the MP3
+  bytes stored as integers in HDF5 to 16 kHz PCM_32 and preserves the channel count.
+  The resulting WAVs have no verified start offset relative to video. The dataloader
+  does not return audio. Regenerate sidecars written by the previous integer-copy
+  path from the original HDF5 before use. Updating the code leaves existing files unchanged.
 - **Raw events are not a frame feature.** The full sparse event stream is preserved losslessly
   as `events/episode_XXXXXX.npz` (`events`: N×3 int64, `timestamps`: N float64). The event-camera
   *render* is kept as the `event_cam` video.
@@ -178,3 +182,9 @@ Splits (author-preserved, in `meta/splits.json`): **train = 111, test = 37**, 1 
 
 *This is an unofficial, community reformatting. It reorganizes and resamples the data; refer to the
 original TU Wien record for the authoritative, full-rate source.*
+
+### Audio regression check
+
+Run `python -m unittest discover -s tests` from this repository. Set
+`REASSEMBLE_AUDIO_H5` to an original REASSEMBLE HDF5 recording to also compare
+sample counts and channels against a PyAV decode. No downloads are performed.

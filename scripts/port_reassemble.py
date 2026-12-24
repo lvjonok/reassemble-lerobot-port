@@ -20,7 +20,7 @@ Source: https://researchdata.tuwien.ac.at/records/0ewrv-8cb44 (DOI 10.48436/0ewr
 Paper:  https://arxiv.org/abs/2502.05086
 
 REASSEMBLE stores one HDF5 per recording session. Each h5 holds encoded video
-blobs (3 RGB cams + 1 event-camera render), raw int64 PCM audio, a sparse event
+blobs (3 RGB cams + 1 event-camera render), MP3 bytes in integer arrays, a sparse event
 stream, multi-rate proprioception + force/torque, and hierarchical action-segment
 annotations. We map ONE h5 -> ONE LeRobot episode (long-horizon preserved), with
 per-frame ``task`` taken from the active high-level segment.
@@ -45,13 +45,12 @@ import gc
 import io
 import json
 import logging
+import subprocess
 import tempfile
 import zipfile
 from pathlib import Path
 
 import numpy as np
-
-from lerobot.datasets import LeRobotDataset
 
 REASSEMBLE_ROBOT_TYPE = "franka"
 
@@ -74,7 +73,7 @@ DEFAULT_VIDEO_HW = {
 # master clock preference (first present camera wins); some recordings lack `hand`.
 MASTER_CLOCK_PREFERENCE = ["hand", "hama1", "hama2", "capture_node-camera-image"]
 AUDIO_KEYS = {"hand": "hand_audio", "hama1": "hama1_audio", "hama2": "hama2_audio"}
-AUDIO_SAMPLE_RATE = 16000  # no audio timestamps in h5; assume uniform over recording
+AUDIO_SAMPLE_RATE = 16000  # WAV output rate, independent of the source codec rate
 # robot_state arrays concatenated (in order) into observation.state
 STATE_PARTS = ["joint_positions", "joint_velocities", "joint_efforts", "gripper_positions", "pose", "velocity"]
 
@@ -278,6 +277,43 @@ def add_episode(dataset, h5, fps: int):
     return n
 
 
+def _write_audio(values, path: Path):
+    """REASSEMBLE stores one encoded MP3 byte per integer."""
+    import soundfile as sf
+
+    values = np.asarray(values)
+    if (
+        values.ndim != 1
+        or not values.size
+        or values.dtype.kind not in "iu"
+        or values.min() < 0
+        or values.max() > 255
+    ):
+        raise ValueError(f"{path}: expected a nonempty vector of MP3 bytes")
+
+    # Preserve the source channels. Decode before resampling, without changing
+    # the length to fit any camera clock. Publish only after successful decode.
+    with tempfile.TemporaryDirectory(dir=path.parent) as temp:
+        pending = Path(temp) / "audio.wav"
+        result = subprocess.run(
+            [
+                "ffmpeg", "-nostdin", "-v", "error", "-xerror",
+                "-protocol_whitelist", "pipe", "-f", "mp3", "-i", "pipe:0",
+                "-map", "0:a:0", "-map_metadata", "-1",
+                "-ar", str(AUDIO_SAMPLE_RATE), "-c:a", "pcm_s32le", str(pending),
+            ],
+            input=values.astype(np.uint8, copy=False).tobytes(),
+            stderr=subprocess.PIPE,
+        )
+        if result.returncode:
+            detail = result.stderr.decode(errors="replace").strip()
+            raise ValueError(f"{path}: MP3 decode failed: {detail}")
+        info = sf.info(pending)
+        if not info.frames or info.samplerate != AUDIO_SAMPLE_RATE or info.subtype != "PCM_32":
+            raise ValueError(f"{path}: invalid decoded WAV")
+        pending.replace(path)
+
+
 def write_sidecars(root: Path, ep_idx: int, h5, raw_events: bool, audio: bool):
     """Write heavy modalities straight from h5 to disk, freeing each immediately."""
     if raw_events and "events" in h5:
@@ -289,15 +325,11 @@ def write_sidecars(root: Path, ep_idx: int, h5, raw_events: bool, audio: bool):
         del ev, ev_ts
         gc.collect()
     if audio:
-        import soundfile as sf
-
         d = root / "audio" / f"episode_{ep_idx:06d}"
         for cam, key in AUDIO_KEYS.items():
             if key in h5:
                 d.mkdir(parents=True, exist_ok=True)
-                a = np.asarray(h5[key]).ravel().astype(np.int32)
-                sf.write(d / f"{cam}.wav", a, AUDIO_SAMPLE_RATE, subtype="PCM_32")
-                del a
+                _write_audio(h5[key], d / f"{cam}.wav")
         gc.collect()
 
 
@@ -362,6 +394,8 @@ def port_reassemble(
     audio: bool = False,
     push_to_hub: bool = False,
 ):
+    from lerobot.datasets import LeRobotDataset
+
     splits = _load_splits(splits_dir)
     episode_splits: dict[int, dict] = {}
     dataset = None
@@ -405,7 +439,7 @@ def main():
     p.add_argument("--limit", type=int, default=None, help="Only port the first N recordings (pilot)")
     p.add_argument("--names", nargs="*", default=None, help="Only these recording stems")
     p.add_argument("--raw-events", action="store_true", help="Write full raw event sidecars (large)")
-    p.add_argument("--audio", action="store_true", help="Write per-episode wav audio sidecars")
+    p.add_argument("--audio", action="store_true", help="Decode MP3 to 16 kHz WAV sidecars (requires ffmpeg)")
     p.add_argument("--push-to-hub", action="store_true")
     args = p.parse_args()
     port_reassemble(

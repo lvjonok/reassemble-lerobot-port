@@ -160,7 +160,7 @@
   <h3>The three hard parts</h3>
   <ul class="clean">
     <li><b>Multi-rate fusion.</b> Cameras, F/T, audio, events and proprioception all run at different rates with separate timestamp arrays. LeRobot is strictly fixed-fps and frame-aligned, so everything must be resampled onto one master clock.</li>
-    <li><b>Modalities LeRobot doesn't natively model.</b> Standalone <b>audio</b> and a sparse <b>event stream</b> have no first-class LeRobot feature slot. We bridge them (audio muxed into video; events as a sidecar).</li>
+    <li><b>Modalities LeRobot doesn't natively model.</b> Standalone <b>audio</b> and a sparse <b>event stream</b> have no first-class LeRobot feature slot. We bridge them (audio in WAV sidecars; events as a sidecar).</li>
     <li><b>Going beyond the official converter.</b> The authors' own <code>h5_to_rlds.py</code> keeps only 3 RGB cams + proprioception. We pull the <b>full</b> sensor set straight from the raw h5 — there is no reference implementation for the F/T, audio, and event parts; we write them.</li>
   </ul>
 
@@ -226,7 +226,7 @@ setsid aria2c -x8 -s8 -c -d . -o data.zip "$B/data.zip/content" &gt; aria.log 2&
         <li><code>hama1</code> · <code>hama2</code> — exterior RGB, mp4 blob <span class="tag t-ok">video</span></li>
         <li><code>hand</code> — wrist RGB, mp4 blob <span class="tag t-ok">video · master clock</span></li>
         <li><code>capture_node</code> — DAVIS event-cam render, mp4 <span class="tag t-ok">video</span></li>
-        <li><code>hama1/2/hand_audio</code> — mp3 blobs <span class="tag t-warn">mux</span></li>
+        <li><code>hama1/2/hand_audio</code> — mp3 blobs <span class="tag t-warn">decode</span></li>
         <li><code>events</code> — N×3 <code>(x, y, polarity)</code> sparse <span class="tag t-bad">sidecar</span></li>
       </ul>
     </div>
@@ -319,12 +319,11 @@ ds.push_to_hub(tags=[<span class="st">"reassemble"</span>,<span class="st">"cont
 
   <h3>1 · Multi-rate alignment <span class="tag t-warn">biggest work item</span></h3>
   <p>LeRobot needs one row per timestep across all features. We adopt the authors' approach: <b>hand-camera timestamps are the master clock</b>; every other sensor is sampled by <b>nearest timestamp</b> (<code>find_closest_timestamps</code>), no interpolation. Videos are decoded and indexed to the same instants.</p>
-  <div class="note w"><div class="h">Fidelity cost</div>F/T is high-rate (likely ~1 kHz) and audio is far higher; nearest-sampling to ~30 fps <b>throws away the fine contact signal</b> that makes this dataset valuable. Mitigations below (high-rate sidecar / muxed audio) preserve it outside the frame grid.</div>
+  <div class="note w"><div class="h">Fidelity cost</div>F/T is high-rate (likely ~1 kHz) and audio is far higher; nearest-sampling to ~30 fps <b>throws away the fine contact signal</b> that makes this dataset valuable. Mitigations below (high-rate sidecar / separate WAV) preserve it outside the frame grid.</div>
 
   <h3>2 · Audio <span class="tag t-ok">wav sidecar</span></h3>
-  <p><b>Introspection correction:</b> audio is <b>not mp3</b> — it's stored as raw <code>int64</code> PCM arrays (~16 kHz, no timestamp track) under <code>hama1_audio</code> / <code>hama2_audio</code> / <code>hand_audio</code>. Two facts kill the original mux plan: LeRobot has no standalone audio feature, and <b>v3 packs several episodes into one chunked mp4</b>, so there's no clean per-episode mp4 to mux into. We therefore write audio as a <b>per-episode wav sidecar</b> (<code>audio/episode_XXXXXX/&lt;cam&gt;.wav</code>, PCM_32), lossless and documented in the card.</p>
-  <pre><button class="copy">copy</button><code><span class="cm"># per camera, straight from h5 (assumed 16 kHz, uniform over recording):</span>
-soundfile.write(<span class="st">f"audio/episode_{ep:06d}/{cam}.wav"</span>, pcm_i32, <span class="nm">16000</span>, subtype=<span class="st">"PCM_32"</span>)</code></pre>
+  <p>The HDF5 audio arrays contain encoded MP3 bytes. Each integer holds a byte, not an amplitude. Decode the stream with FFmpeg and write one 16 kHz PCM_32 WAV per microphone, keeping the original channel count. These files are separate from the video. Their clock alignment is unverified. Regenerate sidecars from older integer-copy conversions before use.</p>
+  <pre><button class="copy">copy</button><code>_write_audio(h5[key], audio_dir / f"{cam}.wav")</code></pre>
 
   <h3>3 · Event camera <span class="tag t-ok">video kept</span> · <span class="tag t-bad">raw events sidecar</span></h3>
   <p>The DAVIS render (<code>capture_node</code>) is a normal mp4 → goes in as <code>observation.images.event_cam</code>. The <b>raw event stream</b> (<code>events</code>, N×3, variable count per frame) has <b>no fixed-shape slot</b> in LeRobot's parquet schema. Options, in order of recommendation:</p>
@@ -394,8 +393,8 @@ setsid uv run python examples/port_datasets/port_reassemble.py \
     <thead><tr><th>Risk</th><th>Sev</th><th>Mitigation</th></tr></thead>
     <tbody>
       <tr><td><b>Disk</b> — 122 GiB free vs 58+58 GiB zip+unzip + port output</td><td><span class="tag t-bad">high</span></td><td>Delete zip post-unzip; batch-port &amp; delete consumed h5; monitor <code>df</code>.</td></tr>
-      <tr><td><b>Multi-rate downsampling</b> drops contact-scale F/T &amp; audio detail</td><td><span class="tag t-warn">med</span></td><td>Native-rate F/T sidecar + muxed audio preserve full signal off the frame grid.</td></tr>
-      <tr><td><b>Audio is non-native</b> in LeRobot</td><td><span class="tag t-warn">med</span></td><td>Mux into mp4; document that dataloader won't return audio tensors.</td></tr>
+      <tr><td><b>Multi-rate downsampling</b> drops contact-scale F/T &amp; audio detail</td><td><span class="tag t-warn">med</span></td><td>Native-rate F/T sidecar + WAV sidecars preserve full signal off the frame grid.</td></tr>
+      <tr><td><b>Audio is non-native</b> in LeRobot</td><td><span class="tag t-warn">med</span></td><td>Write WAV sidecars and document that dataloader won't return audio tensors.</td></tr>
       <tr><td><b>Raw events</b> have no frame-feature slot</td><td><span class="tag t-warn">med</span></td><td>Sidecar npz (+ optional binned video). Confirm Hub upload of extra dirs.</td></tr>
       <tr><td><b>Schema drift</b> — README vs code disagree on shapes</td><td><span class="tag t-warn">med</span></td><td>Introspect real h5 first; assert shapes; fail loud on mismatch.</td></tr>
       <tr><td><b>Action semantics</b> — EE-pose abs target may not suit all users</td><td><span class="tag t-info">low</span></td><td>Store joint + EE, abs values; users derive deltas. Document clearly.</td></tr>
